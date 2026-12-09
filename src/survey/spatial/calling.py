@@ -2177,7 +2177,7 @@ class Survey:
             else:
                 normer = SpatialNormalizer(self.mdata, chip, chip_key_prop=self.chip_key_prop, bctypes=bctypes)
                 # normer.iterate_donations(save_gif_dir=save_gif_dir, **kwargs)
-                normer.iterate_donations()
+                # normer.iterate_donations()
 
             normer.normalize()
 

@@ -169,7 +169,7 @@ def detect_cellranger_run(path_to_outs: Union[str, Path]) -> bool:
 
 
 def is_multi_run_multiplexed(id: str, 
-                             path_to_crout: Union[str, Path]) -> Tuple[bool, Optional[List[str]]]:
+                             path_to_crout: Union[str, Path]) -> Tuple[bool, List[str]]:
     """
     Determines if a `cellranger multi` run was multiplexed.
 
@@ -178,8 +178,9 @@ def is_multi_run_multiplexed(id: str,
     Parameters
     ----------
     id : str
-        The identifier of the run, expected to match the single sample directory
-        name if not multiplexed.
+        The identifier of the run (the outdir name). Only used for messages; the
+        single per_sample_outs entry of a non-multiplexed run is *not* required to
+        match it (the sample name given to `cellranger multi` is free-form).
     path_to_crout : str or Path
         Path to the Cell Ranger output directory (the parent of 'outs').
 
@@ -187,39 +188,30 @@ def is_multi_run_multiplexed(id: str,
     -------
     multiplexed : bool
         True if the run was multiplexed (more than one sample found).
-    multiplexed_samples : list of str or None
-        A list of sample names if multiplexed, otherwise None.
+    per_sample_outs : list of str
+        The sample subdirectory names found in 'outs/per_sample_outs' (sorted).
 
     Raises
     ------
     ValueError
-        If the 'per_sample_outs' directory is empty or contains a single sample
-        that does not match the provided `id`.
+        If the 'per_sample_outs' directory is empty.
     """
 
+    path_to_crout = Path(path_to_crout)
     samples_in_per_sample_outs = []
 
-    for i in os.listdir(path_to_crout / 'outs/per_sample_outs'):
+    for i in sorted(os.listdir(path_to_crout / 'outs/per_sample_outs')):
         if (path_to_crout / 'outs/per_sample_outs' / i).is_dir():
             samples_in_per_sample_outs.append(i)
 
-    if len(samples_in_per_sample_outs) == 1:
-        if samples_in_per_sample_outs[0] != id:
-            raise ValueError(
-                f"Expected single sample directory in 'per_sample_outs' at {path_to_crout}, "
-                f"but found {samples_in_per_sample_outs[0]}.")
-        else:
-            multiplexed = False
-            multiplexed_samples = None
-    elif len(samples_in_per_sample_outs) == 0:
+    if len(samples_in_per_sample_outs) == 0:
         raise ValueError(
-            f"No sample directories found in 'per_sample_outs' at {path_to_crout}."
+            f"No sample directories found in 'per_sample_outs' at {path_to_crout} (run id '{id}')."
         )
-    else:
-        multiplexed = True
-        multiplexed_samples = samples_in_per_sample_outs
+
+    multiplexed = len(samples_in_per_sample_outs) > 1
     
-    return multiplexed, multiplexed_samples
+    return multiplexed, samples_in_per_sample_outs
 
 
 class CellrangerOutdir:
@@ -250,10 +242,15 @@ class CellrangerOutdir:
     multiplexed : bool
         True if the `multi` run was multiplexed.
     multiplexed_samples : list of str or None
-        List of sample names if multiplexed, otherwise None.
+        List of per_sample_outs sample names if multiplexed, otherwise None.
+    per_sample_outs : list of str or None
+        All per_sample_outs sample names for a `multi` run (one entry when not
+        multiplexed), None for a `count` run.
     paths : dict
         A nested dictionary mapping sample tags to their relevant file paths,
-        such as filtered barcodes and metrics summaries.
+        such as filtered barcodes and metrics summaries. For a non-multiplexed
+        run there is a single key, `sampletag`; for a multiplexed run the keys
+        are the per_sample_outs sample names.
     raw_h5_path : Path
         Path to the raw feature-barcode matrix HDF5 file.
     """
@@ -283,10 +280,12 @@ class CellrangerOutdir:
         self.paths = {}
 
         if self.multi_run:
-            self.multiplexed, self.multiplexed_samples = is_multi_run_multiplexed(self.id, path_to_crout)
+            self.multiplexed, self.per_sample_outs = is_multi_run_multiplexed(self.id, path_to_crout)
+            self.multiplexed_samples = self.per_sample_outs if self.multiplexed else None
         else:
             self.multiplexed = False
             self.multiplexed_samples = None
+            self.per_sample_outs = None
             
         
         if self.multi_run:
@@ -296,33 +295,26 @@ class CellrangerOutdir:
                 raw_h5_path = path_to_crout / 'outs/raw_feature_bc_matrix.h5'
             self.raw_h5_path = raw_h5_path
 
+            # Non-multiplexed: single per_sample_outs entry, keyed by sampletag.
+            # Multiplexed: one entry per per_sample_outs sample, keyed by its name.
             if not self.multiplexed:
-                self.paths[self.sampletag] = {}
-                if not self.crv10:
-                    filtered_bcs_path = path_to_crout / f'outs/per_sample_outs/{self.id}/count/sample_filtered_feature_bc_matrix/barcodes.tsv.gz'
-                else:
-                    filtered_bcs_path = path_to_crout / f'outs/per_sample_outs/{self.id}/sample_filtered_feature_bc_matrix/barcodes.tsv.gz'
-                # self.paths[self.sampletag]['raw_h5'] = raw_h5_path
-                self.paths[self.sampletag]['filtered_bcs'] = filtered_bcs_path
+                key_to_dirname = {self.sampletag: self.per_sample_outs[0]}
+            else:
+                key_to_dirname = {sample: sample for sample in self.multiplexed_samples}
 
-                metrics_summary_path = path_to_crout / f'outs/per_sample_outs/{self.id}/metrics_summary.csv'
+            for key, dirname in key_to_dirname.items():
+                self.paths[key] = {}
+                if not self.crv10:
+                    filtered_bcs_path = path_to_crout / f'outs/per_sample_outs/{dirname}/count/sample_filtered_feature_bc_matrix/barcodes.tsv.gz'
+                else:
+                    filtered_bcs_path = path_to_crout / f'outs/per_sample_outs/{dirname}/sample_filtered_feature_bc_matrix/barcodes.tsv.gz'
+                # self.paths[key]['raw_h5'] = raw_h5_path
+                self.paths[key]['filtered_bcs'] = filtered_bcs_path
+
+                metrics_summary_path = path_to_crout / f'outs/per_sample_outs/{dirname}/metrics_summary.csv'
                 if not metrics_summary_path.exists():
                     metrics_summary_path = None
-                self.paths[self.sampletag]['metrics_summary'] = metrics_summary_path
-            else:
-                for sample in self.multiplexed_samples:
-                    self.paths[sample] = {}
-                    if not self.crv10:
-                        filtered_bcs_path = path_to_crout / f'outs/per_sample_outs/{sample}/count/sample_filtered_feature_bc_matrix/barcodes.tsv.gz'
-                    else:
-                        filtered_bcs_path = path_to_crout / f'outs/per_sample_outs/{sample}/sample_filtered_feature_bc_matrix/barcodes.tsv.gz'
-                    # self.paths[sample]['raw_h5'] = raw_h5_path
-                    self.paths[sample]['filtered_bcs'] = filtered_bcs_path
-                    
-                    metrics_summary_path = path_to_crout / f'outs/per_sample_outs/{sample}/metrics_summary.csv'
-                    if not metrics_summary_path.exists():
-                        metrics_summary_path = None
-                    self.paths[sample]['metrics_summary'] = metrics_summary_path
+                self.paths[key]['metrics_summary'] = metrics_summary_path
         else:
             self.paths[self.sampletag] = {}
             raw_h5_path = path_to_crout / 'outs/raw_feature_bc_matrix.h5'
@@ -485,14 +477,15 @@ class Experiment:
     def get_bcs(self,
                 sample: str,
                 use: str = 'union',
-                warn_threshold: float = 0.05) -> np.ndarray:
+                warn_threshold: float = 0.05,
+                mux_sample: Optional[str] = None) -> np.ndarray:
         """
         Gets cell barcodes for a given sample, consolidating from multiple runs.
 
         Parameters
         ----------
         sample : str
-            The sample identifier (e.g., 'S1').
+            The sample identifier (e.g., 'S1'); the name of the directory under 'cr'.
         use : {'union', 'intersection', 'first'}, optional
             Method to consolidate barcodes from multiple runs.
             - 'union' (default): Returns the union of all barcodes.
@@ -501,6 +494,11 @@ class Experiment:
         warn_threshold : float, optional
             If the relative difference in the number of barcodes between runs
             exceeds this threshold, a warning is issued. Default is 0.05 (5%).
+        mux_sample : str, optional
+            For a multiplexed `cellranger multi` run (several real samples pooled
+            into one GEM well), the per_sample_outs sample name whose barcodes to
+            return (e.g. 'exp455-S1'). If None (default), the union of all
+            multiplexed samples' barcodes is used.
 
         Returns
         -------
@@ -516,10 +514,17 @@ class Experiment:
                     for sampletag in crout.paths: # should only be one
                         bcs_path = crout.paths[sampletag]['filtered_bcs']
                         bcs.append(pd.read_csv(bcs_path, sep='\t', header=None).values.flatten().tolist())
+                elif mux_sample is not None:
+                    if mux_sample not in crout.paths:
+                        raise ValueError(
+                            f"'{mux_sample}' is not a per_sample_outs sample of {crout.path}. "
+                            f"Available: {crout.multiplexed_samples}.")
+                    bcs_path = crout.paths[mux_sample]['filtered_bcs']
+                    bcs.append(pd.read_csv(bcs_path, sep='\t', header=None).values.flatten().tolist())
                 else:
                     sub_bcs = []
-                    for sample in crout.multiplexed_samples: # multiple, take the union no matter what
-                        bcs_path = crout.paths[sample]['filtered_bcs']
+                    for mux in crout.multiplexed_samples: # multiple, take the union no matter what
+                        bcs_path = crout.paths[mux]['filtered_bcs']
                         sub_bcs.append(pd.read_csv(bcs_path, sep='\t', header=None).values.flatten().tolist())
                     bcs.append(reduce(np.union1d, sub_bcs))
             else:
@@ -549,14 +554,19 @@ class Experiment:
         return return_bcs
 
     def get_metrics(self,
-                    sample: str) -> np.ndarray:
+                    sample: str,
+                    mux_sample: Optional[str] = None) -> np.ndarray:
         """
         Gets sequencing metrics summary data for a given sample.
 
         Parameters
         ----------
         sample : str
-            The sample identifier (e.g., 'S1').
+            The sample identifier (e.g., 'S1'); the name of the directory under 'cr'.
+        mux_sample : str, optional
+            For a multiplexed run, restrict to this per_sample_outs sample
+            (e.g. 'exp455-S1'). If None (default), all multiplexed samples are
+            returned.
 
         Returns
         -------
@@ -581,8 +591,16 @@ class Experiment:
                         metrics_df['mux_sample'] = None
                         metrics.append(metrics_df.T)
                 else:
-                    for sample in crout.multiplexed_samples:
-                        metrics_summary_path = crout.paths[sample]['metrics_summary']
+                    if mux_sample is not None:
+                        if mux_sample not in crout.paths:
+                            raise ValueError(
+                                f"'{mux_sample}' is not a per_sample_outs sample of {crout.path}. "
+                                f"Available: {crout.multiplexed_samples}.")
+                        mux_samples = [mux_sample]
+                    else:
+                        mux_samples = crout.multiplexed_samples
+                    for mux in mux_samples:
+                        metrics_summary_path = crout.paths[mux]['metrics_summary']
                         if metrics_summary_path is None:
                             continue
                         metrics_df = pd.read_csv(metrics_summary_path)
@@ -591,7 +609,7 @@ class Experiment:
                             metrics_df[info_key] = crout.info[info_key]
                         metrics_df['multi_run'] = True
                         metrics_df['multiplexed'] = True
-                        metrics_df['mux_sample'] = sample
+                        metrics_df['mux_sample'] = mux
                         metrics.append(metrics_df.T)
             else:
                 metrics_summary_path = crout.paths[crout.sampletag]['metrics_summary']
@@ -726,13 +744,23 @@ def make_mudata(exp_path: Union[str, Path],
     exp_data_mapper : dict
         A dictionary defining which samples and libraries to load. It must
         contain 'samples' (a list of sample names) and 'libs_dicts' (a list
-        of dictionaries mapping library tags to modalities).
+        of dictionaries mapping library tags to modalities). It may also
+        contain 'mux', a list parallel to 'samples' describing multiplexing
+        (several real samples pooled into one GEM well, e.g. Flex v2 probe
+        barcoding): each entry is either None (not multiplexed) or a dict
+        ``{'id': <pooled run sample token>, 'sample': <per_sample_outs name>}``,
+        e.g. ``{'id': 'S0', 'sample': 'exp455-S1'}`` meaning the sample's data
+        is in ``cr/S0/exp455_S0_<tag>/outs/per_sample_outs/exp455-S1``.
         Example:
         {
             'samples': ['S1', 'S2'],
             'libs_dicts': [
                 {'GEX': ['rna'], 'SBC': ['adt']},  # For S1
                 {'GEX': ['rna'], 'SBC': ['adt']}   # For S2
+            ],
+            'mux': [
+                {'id': 'S0', 'sample': 'exp455-S1'},
+                {'id': 'S0', 'sample': 'exp455-S2'},
             ]
         }
     identifiers : dict, optional
@@ -765,7 +793,8 @@ def make_mudata(exp_path: Union[str, Path],
     Raises
     ------
     ValueError
-        If samples in `exp_data_mapper` are not found in the `Experiment` object.
+        If samples in `exp_data_mapper` are not found in the `Experiment` object,
+        or if a multiplexed run is used without a 'mux' entry.
 
     Examples
     --------
@@ -783,14 +812,37 @@ def make_mudata(exp_path: Union[str, Path],
     
     exp = Experiment(exp_path)
 
-    if any([i not in exp.samples for i in exp_data_mapper['samples']]):
-        raise ValueError(f"Some samples in exp_data_mapper are not present in the experiment: {exp_data_mapper['samples']}. "
+    samples = list(exp_data_mapper['samples'])
+    mux = exp_data_mapper.get('mux')
+    if mux is None:
+        mux = [None] * len(samples)
+    if len(mux) != len(samples):
+        raise ValueError(
+            f"exp_data_mapper['mux'] must have one entry per sample ({len(samples)}), got {len(mux)}.")
+    for entry in mux:
+        if entry is not None and not ({'id', 'sample'} <= set(entry)):
+            raise ValueError(f"Each non-null exp_data_mapper['mux'] entry needs 'id' and 'sample' keys, got {entry}.")
+
+    # The sample token used on disk: the pooled run's id when multiplexed, else the sample itself
+    run_samples = [m['id'] if m is not None else s for s, m in zip(samples, mux)]
+    mux_samples = [m['sample'] if m is not None else None for m in mux]
+
+    missing = [rs for rs in run_samples if rs not in exp.samples]
+    if missing:
+        raise ValueError(f"Some samples in exp_data_mapper are not present in the experiment: {missing}. "
                             f"Available samples: {list(exp.samples)}.")
 
     exp.validate_paths(error=True)
     exp.validate_multiplexed(error=True)
 
-    default_batches = range(len(exp_data_mapper['samples']))
+    for sample, run_sample, mux_sample in zip(samples, run_samples, mux_samples):
+        if mux_sample is None and any(crout.multiplexed for crout in exp.samples[run_sample]):
+            raise ValueError(
+                f"Sample {sample} of {exp.exp_name} is a multiplexed run "
+                f"(per_sample_outs: {exp.samples[run_sample][0].multiplexed_samples}) but exp_data_mapper "
+                "has no 'mux' entry for it; provide {'id': <pooled run sample>, 'sample': <per_sample_outs name>}.")
+
+    default_batches = range(len(samples))
 
     if identifiers is None:
         identifiers = {'batch': default_batches}
@@ -804,25 +856,37 @@ def make_mudata(exp_path: Union[str, Path],
 
     mdatas = []
 
-    for sample, libs_dict, batch in zip(exp_data_mapper['samples'], exp_data_mapper['libs_dicts'], identifiers['batch']):
-        bcs = exp.get_bcs(sample, use=use_bcs)
-        if return_metrics:
-            metrics.append(exp.get_metrics(sample))
+    # Pooled (multiplexed) raw matrices are shared by several samples; read each once.
+    h5_cache = {}
 
-        if use_gex is None:
-            use_gex = list(libs_dict.keys())[0]
-        
-        crout = exp.get_crout_tag(sample, use_gex)    
-
-        adatas_split = {}
-        
-        # Add the gex_use rna
+    def _read_raw(crout: CellrangerOutdir, cache: bool) -> sc.AnnData:
+        key = (crout.raw_h5_path, use_mtx)
+        if key in h5_cache:
+            return h5_cache[key]
         with QuietScanpyLoad(verbosity):
             if use_mtx:
                 adata = sc.read_10x_mtx(crout.raw_h5_path.with_suffix(''), gex_only=False)
             else:
                 adata = sc.read_10x_h5(crout.raw_h5_path, gex_only=False)
             adata.var_names_make_unique()
+        if cache:
+            h5_cache[key] = adata
+        return adata
+
+    for sample, run_sample, mux_sample, libs_dict, batch in zip(samples, run_samples, mux_samples, exp_data_mapper['libs_dicts'], identifiers['batch']):
+        bcs = exp.get_bcs(run_sample, use=use_bcs, mux_sample=mux_sample)
+        if return_metrics:
+            metrics.append(exp.get_metrics(run_sample, mux_sample=mux_sample))
+
+        if use_gex is None:
+            use_gex = list(libs_dict.keys())[0]
+        
+        crout = exp.get_crout_tag(run_sample, use_gex)    
+
+        adatas_split = {}
+        
+        # Add the gex_use rna
+        adata = _read_raw(crout, cache=mux_sample is not None)
 
         gex_vars = adata.var_names[adata.var['feature_types'] == 'Gene Expression']
         
@@ -831,17 +895,14 @@ def make_mudata(exp_path: Union[str, Path],
         # Add all the tag data
 
         for tag in libs_dict:
-            crout = exp.get_crout_tag(sample, tag)    
-            with QuietScanpyLoad(verbosity):
-                if use_mtx:
-                    adata = sc.read_10x_mtx(crout.raw_h5_path.with_suffix(''), gex_only=False)
-                else:
-                    adata = sc.read_10x_h5(crout.raw_h5_path, gex_only=False)
-                adata.var_names_make_unique()
+            crout = exp.get_crout_tag(run_sample, tag)    
+            adata = _read_raw(crout, cache=mux_sample is not None)
             for mod in libs_dict[tag]:
                 tag_var = filter_var(adata.var, libs_dict[tag], mod)
                 adatas_split[mod] = get_ind_adata(adata, bcs, tag_var.index, batch)
         mdatas.append(md.MuData(adatas_split))
+
+    h5_cache.clear()
 
     for id_col in identifiers:
         for mdata, val in zip(mdatas, identifiers[id_col]):

@@ -30,7 +30,9 @@ dependencies = [
     "scipy>=1.15.0,<1.16.0",
     "seaborn>=0.13.0,<0.14.0",
     "scikit-image>=0.25.0,<0.26.0",
-    "anytree>=2.12.0,<2.13.0"
+    "anytree>=2.12.0,<2.13.0",
+    "google-genai>=1.0.0",
+    "pydantic>=2.0.0,<3.0.0"
 ]
 
 [project.optional-dependencies]
@@ -48,6 +50,9 @@ test = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"survey.singlecell" = ["*.txt"]
 
 [tool.setuptools]
 zip-safe = false

@@ -38,8 +38,29 @@ DATAMAPPER_COLUMNS = [
     'use_bcs', 'gex_tag', 'use_mtx', 'add_metrics', 'metrics_dir'
 ]
 
+# Optional columns in data_mapper.tsv (added as all-NaN if absent, for backwards compatibility).
+# These describe sample multiplexing (e.g. 10x Flex v2 probe barcodes), where several real
+# samples ('samp-id') were pooled into one GEM well and run together through `cellranger multi`:
+#   mux_id     - the sample token used for the pooled run's directory/outdir name, e.g. 'S0'
+#                (cr/S0/exp455_S0_SBC). Blank means the run is not multiplexed and the outdir
+#                is found under the 'samp-id' itself.
+#   mux_sample - the name of this sample's subdirectory in outs/per_sample_outs/, e.g. 'exp455-S1'
+#                (the [samples] sample_id from the multi config). Required whenever mux_id is set.
+MUX_COLUMNS = ['mux_id', 'mux_sample']
+
 # Filter code groups - if the exact match column is not null, the suffix columns must be null
 FILTER_CODE_GROUPS = ['id', 'gi', 'ft']
+
+
+def _na_to_none(value: Any) -> Any:
+    """Return None for missing values (None/NaN/empty string), else the value unchanged."""
+    if value is None:
+        return None
+    if isinstance(value, float) and np.isnan(value):
+        return None
+    if isinstance(value, str) and value.strip() == '':
+        return None
+    return value
 
 
 def read_data_mapper(filepath: Union[str, Path]) -> pd.DataFrame:
@@ -216,7 +237,7 @@ def detect_cellranger_run(path_to_outs: Union[str, Path]) -> bool:
 
 
 def is_multi_run_multiplexed(id: str, 
-                             path_to_crout: Union[str, Path]) -> Tuple[bool, Optional[List[str]]]:
+                             path_to_crout: Union[str, Path]) -> Tuple[bool, List[str]]:
     """
     Determines if a `cellranger multi` run was multiplexed.
 
@@ -225,8 +246,9 @@ def is_multi_run_multiplexed(id: str,
     Parameters
     ----------
     id : str
-        The identifier of the run, expected to match the single sample directory
-        name if not multiplexed.
+        The identifier of the run (the outdir name). Only used for messages; the
+        single per_sample_outs entry of a non-multiplexed run is *not* required to
+        match it (the sample name given to `cellranger multi` is free-form).
     path_to_crout : str or Path
         Path to the Cell Ranger output directory (the parent of 'outs').
 
@@ -234,39 +256,30 @@ def is_multi_run_multiplexed(id: str,
     -------
     multiplexed : bool
         True if the run was multiplexed (more than one sample found).
-    multiplexed_samples : list of str or None
-        A list of sample names if multiplexed, otherwise None.
+    per_sample_outs : list of str
+        The sample subdirectory names found in 'outs/per_sample_outs' (sorted).
 
     Raises
     ------
     ValueError
-        If the 'per_sample_outs' directory is empty or contains a single sample
-        that does not match the provided `id`.
+        If the 'per_sample_outs' directory is empty.
     """
 
+    path_to_crout = Path(path_to_crout)
     samples_in_per_sample_outs = []
 
-    for i in os.listdir(path_to_crout / 'outs/per_sample_outs'):
+    for i in sorted(os.listdir(path_to_crout / 'outs/per_sample_outs')):
         if (path_to_crout / 'outs/per_sample_outs' / i).is_dir():
             samples_in_per_sample_outs.append(i)
 
-    if len(samples_in_per_sample_outs) == 1:
-        if samples_in_per_sample_outs[0] != id:
-            raise ValueError(
-                f"Expected single sample directory in 'per_sample_outs' at {path_to_crout}, "
-                f"but found {samples_in_per_sample_outs[0]}.")
-        else:
-            multiplexed = False
-            multiplexed_samples = None
-    elif len(samples_in_per_sample_outs) == 0:
+    if len(samples_in_per_sample_outs) == 0:
         raise ValueError(
-            f"No sample directories found in 'per_sample_outs' at {path_to_crout}."
+            f"No sample directories found in 'per_sample_outs' at {path_to_crout} (run id '{id}')."
         )
-    else:
-        multiplexed = True
-        multiplexed_samples = samples_in_per_sample_outs
+
+    multiplexed = len(samples_in_per_sample_outs) > 1
     
-    return multiplexed, multiplexed_samples
+    return multiplexed, samples_in_per_sample_outs
 
 
 class CellrangerOutdir:
@@ -297,10 +310,16 @@ class CellrangerOutdir:
     multiplexed : bool
         True if the `multi` run was multiplexed.
     multiplexed_samples : list of str or None
-        List of sample names if multiplexed, otherwise None.
+        List of per_sample_outs sample names if multiplexed, otherwise None.
+    per_sample_outs : list of str or None
+        All per_sample_outs sample names for a `multi` run (one entry when not
+        multiplexed), None for a `count` run.
     paths : dict
         A nested dictionary mapping sample tags to their relevant file paths,
-        such as filtered barcodes and metrics summaries.
+        such as filtered barcodes and metrics summaries. For a non-multiplexed
+        run there is a single key, `sampletag`; for a multiplexed run the keys
+        are the per_sample_outs sample names. Use `get_sample_paths()` rather
+        than indexing this directly.
     raw_h5_path : Path
         Path to the raw feature-barcode matrix HDF5 file.
     """
@@ -330,10 +349,12 @@ class CellrangerOutdir:
         self.paths = {}
 
         if self.multi_run:
-            self.multiplexed, self.multiplexed_samples = is_multi_run_multiplexed(self.id, path_to_crout)
+            self.multiplexed, self.per_sample_outs = is_multi_run_multiplexed(self.id, path_to_crout)
+            self.multiplexed_samples = self.per_sample_outs if self.multiplexed else None
         else:
             self.multiplexed = False
             self.multiplexed_samples = None
+            self.per_sample_outs = None
             
         
         if self.multi_run:
@@ -343,33 +364,26 @@ class CellrangerOutdir:
                 raw_h5_path = path_to_crout / 'outs/raw_feature_bc_matrix.h5'
             self.raw_h5_path = raw_h5_path
 
+            # Non-multiplexed: single per_sample_outs entry, keyed by sampletag.
+            # Multiplexed: one entry per per_sample_outs sample, keyed by its name.
             if not self.multiplexed:
-                self.paths[self.sampletag] = {}
-                if not self.crv10:
-                    filtered_bcs_path = path_to_crout / f'outs/per_sample_outs/{self.id}/count/sample_filtered_feature_bc_matrix/barcodes.tsv.gz'
-                else:
-                    filtered_bcs_path = path_to_crout / f'outs/per_sample_outs/{self.id}/sample_filtered_feature_bc_matrix/barcodes.tsv.gz'
-                # self.paths[self.sampletag]['raw_h5'] = raw_h5_path
-                self.paths[self.sampletag]['filtered_bcs'] = filtered_bcs_path
+                key_to_dirname = {self.sampletag: self.per_sample_outs[0]}
+            else:
+                key_to_dirname = {sample: sample for sample in self.multiplexed_samples}
 
-                metrics_summary_path = path_to_crout / f'outs/per_sample_outs/{self.id}/metrics_summary.csv'
+            for key, dirname in key_to_dirname.items():
+                self.paths[key] = {}
+                if not self.crv10:
+                    filtered_bcs_path = path_to_crout / f'outs/per_sample_outs/{dirname}/count/sample_filtered_feature_bc_matrix/barcodes.tsv.gz'
+                else:
+                    filtered_bcs_path = path_to_crout / f'outs/per_sample_outs/{dirname}/sample_filtered_feature_bc_matrix/barcodes.tsv.gz'
+                # self.paths[key]['raw_h5'] = raw_h5_path
+                self.paths[key]['filtered_bcs'] = filtered_bcs_path
+
+                metrics_summary_path = path_to_crout / f'outs/per_sample_outs/{dirname}/metrics_summary.csv'
                 if not metrics_summary_path.exists():
                     metrics_summary_path = None
-                self.paths[self.sampletag]['metrics_summary'] = metrics_summary_path
-            else:
-                for sample in self.multiplexed_samples:
-                    self.paths[sample] = {}
-                    if not self.crv10:
-                        filtered_bcs_path = path_to_crout / f'outs/per_sample_outs/{sample}/count/sample_filtered_feature_bc_matrix/barcodes.tsv.gz'
-                    else:
-                        filtered_bcs_path = path_to_crout / f'outs/per_sample_outs/{sample}/sample_filtered_feature_bc_matrix/barcodes.tsv.gz'
-                    # self.paths[sample]['raw_h5'] = raw_h5_path
-                    self.paths[sample]['filtered_bcs'] = filtered_bcs_path
-                    
-                    metrics_summary_path = path_to_crout / f'outs/per_sample_outs/{sample}/metrics_summary.csv'
-                    if not metrics_summary_path.exists():
-                        metrics_summary_path = None
-                    self.paths[sample]['metrics_summary'] = metrics_summary_path
+                self.paths[key]['metrics_summary'] = metrics_summary_path
         else:
             self.paths[self.sampletag] = {}
             raw_h5_path = path_to_crout / 'outs/raw_feature_bc_matrix.h5'
@@ -383,6 +397,42 @@ class CellrangerOutdir:
             if not metrics_summary_path.exists():
                 metrics_summary_path = None
             self.paths[self.sampletag]['metrics_summary'] = metrics_summary_path
+
+    def get_sample_paths(self, mux_sample: Optional[str] = None) -> Dict[str, Optional[Path]]:
+        """
+        Get the file paths ('filtered_bcs', 'metrics_summary') for one sample of this run.
+
+        Parameters
+        ----------
+        mux_sample : str, optional
+            For a multiplexed run, the per_sample_outs sample name to select
+            (e.g. 'exp455-S1'). Must be None for a non-multiplexed run.
+
+        Raises
+        ------
+        ValueError
+            If the run is multiplexed and `mux_sample` is not given, if
+            `mux_sample` is given for a non-multiplexed run, or if `mux_sample`
+            is not one of the run's per_sample_outs.
+        """
+        if self.multiplexed:
+            if mux_sample is None:
+                raise ValueError(
+                    f"{self.path} is a multiplexed run; a 'mux_sample' is required to select one of "
+                    f"its per_sample_outs: {self.multiplexed_samples}."
+                )
+            if mux_sample not in self.paths:
+                raise ValueError(
+                    f"'{mux_sample}' is not a per_sample_outs sample of {self.path}. "
+                    f"Available: {self.multiplexed_samples}."
+                )
+            return self.paths[mux_sample]
+        if mux_sample is not None:
+            raise ValueError(
+                f"'mux_sample'={mux_sample!r} was given but {self.path} is not a multiplexed run "
+                f"(per_sample_outs: {self.per_sample_outs})."
+            )
+        return self.paths[self.sampletag]
 
     def __str__(self):
         return f"CellrangerOutdir({self.sampletag})"
@@ -505,6 +555,14 @@ class Tag:
         Dictionary of filter criteria for filter_var().
     outdirs : dict
         Dictionary mapping counts_dir type to output directory objects.
+    mux_id : str or None
+        For a multiplexed run, the sample token of the pooled run directory
+        (e.g. 'S0'); None otherwise.
+    mux_sample : str or None
+        For a multiplexed run, this sample's per_sample_outs name (e.g.
+        'exp455-S1'); None otherwise.
+    run_sample_id : str
+        The sample token actually used on disk (`mux_id` if set, else `sample_id`).
     """
     
     def __init__(self,
@@ -536,20 +594,52 @@ class Tag:
         
         # Store which counts_dir to use (from data_mapper)
         self.counts_dir = first_row.get('counts_dir', 'cr')
+
+        # Multiplexing: the outdir lives under the pooled run's sample token (mux_id),
+        # and this sample's cells are identified by its per_sample_outs entry (mux_sample).
+        self.mux_id = _na_to_none(first_row.get('mux_id'))
+        self.mux_sample = _na_to_none(first_row.get('mux_sample'))
+        if (self.mux_id is None) != (self.mux_sample is None):
+            raise ValueError(
+                f"{exp_name}/{sample_id}/{tag_name}: 'mux_id' and 'mux_sample' must be set together "
+                f"(got mux_id={self.mux_id!r}, mux_sample={self.mux_sample!r})."
+            )
+        self.run_sample_id = self.mux_id if self.mux_id is not None else sample_id
         
         # Build output directories - check ALL possible counts_dirs, not just those in data_mapper
         # The data_mapper tells us which to USE, but we store all that exist
         self.outdirs = {}
-        outdir_name = f"{exp_name}_{sample_id}_{tag_name}"
+        outdir_name = f"{exp_name}_{self.run_sample_id}_{tag_name}"
         
         for counts_dir_type, outdir_class in COUNTS_DIR_REGISTRY.items():
-            outdir_path = path_to_exp / counts_dir_type / sample_id / outdir_name
+            outdir_path = path_to_exp / counts_dir_type / self.run_sample_id / outdir_name
             
             if outdir_path.exists():
                 if counts_dir_type == 'cr':
                     self.outdirs['cr'] = CellrangerOutdir(outdir_path)
                 elif counts_dir_type == 'cb':
                     self.outdirs['cb'] = CellbenderOutdir(outdir_path)
+
+        # Validate the multiplexing spec against what is actually on disk
+        cr_outdir = self.outdirs.get('cr')
+        if cr_outdir is not None:
+            if cr_outdir.multiplexed and self.mux_sample is None:
+                raise ValueError(
+                    f"{exp_name}/{sample_id}/{tag_name}: {cr_outdir.path} is a multiplexed run "
+                    f"(per_sample_outs: {cr_outdir.multiplexed_samples}) but the data_mapper has no "
+                    f"'mux_id'/'mux_sample' for this sample. Set mux_id='{self.run_sample_id}' and "
+                    f"mux_sample to this sample's per_sample_outs name."
+                )
+            if self.mux_sample is not None:
+                # Raises an informative error if mux_sample is not one of the per_sample_outs
+                cr_outdir.get_sample_paths(self.mux_sample)
+        elif self.mux_sample is not None and self.counts_dir == 'cb':
+            raise ValueError(
+                f"{exp_name}/{sample_id}/{tag_name}: a multiplexed sample loaded from CellBender "
+                f"('cb') also needs the matching cellranger outdir "
+                f"({path_to_exp / 'cr' / self.run_sample_id / outdir_name}) to identify this "
+                f"sample's barcodes, but it was not found."
+            )
     
     def _build_filter_criteria(self, row: pd.Series) -> Dict[str, str]:
         """Build filter criteria dictionary from a data_mapper row."""
@@ -598,6 +688,10 @@ class Tag:
         """Get the path to filtered barcodes.
         
         If counts_dir is None, uses self.counts_dir (from data_mapper).
+        For a multiplexed sample with counts_dir 'cr', this is the sample's own
+        per_sample_outs barcode list. Note that for a multiplexed sample loaded
+        from CellBender ('cb') the returned file covers the whole pooled run;
+        use `get_filtered_bcs()` to get this sample's barcodes.
         """
         if counts_dir is None:
             counts_dir = self.counts_dir
@@ -605,13 +699,44 @@ class Tag:
         if outdir is None:
             return None
         if counts_dir == 'cr':
-            return outdir.paths.get(outdir.sampletag, {}).get('filtered_bcs')
+            return outdir.get_sample_paths(self.mux_sample).get('filtered_bcs')
         elif counts_dir == 'cb':
             return outdir.filepaths.get('cbcs')
         return None
 
+    def get_filtered_bcs(self, counts_dir: Optional[str] = None) -> Optional[np.ndarray]:
+        """Get the filtered (cell) barcodes for this sample and tag.
+        
+        If counts_dir is None, uses self.counts_dir (from data_mapper). Returns
+        None if no barcode file is available.
+
+        For a multiplexed sample, CellBender was run on the pooled GEM well, so
+        its cell barcodes span every sample in the pool; they are restricted here
+        to the barcodes cellranger assigned to this sample (its per_sample_outs
+        filtered barcodes), which requires the 'cr' outdir to be present.
+        """
+        if counts_dir is None:
+            counts_dir = self.counts_dir
+        bc_path = self.get_filtered_bcs_path(counts_dir)
+        if bc_path is None or not bc_path.exists():
+            return None
+        bcs = pd.read_csv(bc_path, header=None)[0].values
+
+        if self.mux_sample is not None and counts_dir != 'cr':
+            sample_bc_path = self.get_filtered_bcs_path('cr')
+            if sample_bc_path is None or not sample_bc_path.exists():
+                raise FileNotFoundError(
+                    f"{self.exp_name}/{self.sample_id}/{self.name}: cellranger per-sample barcodes "
+                    f"are required to de-multiplex '{counts_dir}' barcodes, but were not found "
+                    f"({sample_bc_path})."
+                )
+            sample_bcs = pd.read_csv(sample_bc_path, header=None)[0].values
+            bcs = np.intersect1d(bcs, sample_bcs)
+        return bcs
+
     def __str__(self) -> str:
-        return f"Tag({self.name}, use={self.counts_dir}, available={list(self.outdirs.keys())})"
+        mux = f", mux={self.mux_id}/{self.mux_sample}" if self.mux_id is not None else ""
+        return f"Tag({self.name}, use={self.counts_dir}, available={list(self.outdirs.keys())}{mux})"
     
     def __repr__(self) -> str:
         return self.__str__()
@@ -671,6 +796,16 @@ class Sample:
         for tag_name in sample_rows['tag'].unique():
             tag_rows = sample_rows[sample_rows['tag'] == tag_name]
             self.tags[tag_name] = Tag(exp_name, sample_id, tag_name, tag_rows, path_to_exp)
+
+        # Multiplexing info (same across tags by validation; take it from any tag)
+        first_tag = next(iter(self.tags.values()), None)
+        self.mux_id = first_tag.mux_id if first_tag is not None else None
+        self.mux_sample = first_tag.mux_sample if first_tag is not None else None
+
+    @property
+    def multiplexed(self) -> bool:
+        """True if this sample was pooled with others into one GEM well (see MUX_COLUMNS)."""
+        return self.mux_id is not None
     
     def get_tag(self, tag_name: str) -> Optional[Tag]:
         """Get a Tag by name."""
@@ -704,10 +839,9 @@ class Sample:
         
         for tag_name, tag in self.tags.items():
             # Use the counts_dir specified in data_mapper for this tag
-            bc_path = tag.get_filtered_bcs_path()  # Uses tag.counts_dir by default
+            bcs = tag.get_filtered_bcs()  # Uses tag.counts_dir by default; de-multiplexes if needed
             
-            if bc_path is not None and bc_path.exists():
-                bcs = pd.read_csv(bc_path, header=None)[0].values
+            if bcs is not None:
                 bc_sets.append((tag_name, set(bcs)))
         
         if len(bc_sets) == 0:
@@ -742,12 +876,14 @@ class Sample:
                 continue
             
             if self.metrics_dir == 'cr':
-                metrics_path = outdir.paths.get(outdir.sampletag, {}).get('metrics_summary')
+                metrics_path = outdir.get_sample_paths(tag.mux_sample).get('metrics_summary')
                 if metrics_path and metrics_path.exists():
                     metrics = pd.read_csv(metrics_path, thousands=',')
                     metrics['exp'] = self.exp_name
                     metrics['sample'] = self.id
                     metrics['tag'] = tag_name
+                    metrics['mux_id'] = tag.mux_id
+                    metrics['mux_sample'] = tag.mux_sample
                     metrics_list.append(metrics)
         
         if len(metrics_list) == 0:
@@ -756,7 +892,8 @@ class Sample:
         return pd.concat(metrics_list, ignore_index=True)
     
     def __str__(self) -> str:
-        return f"Sample({self.id}, tags={list(self.tags.keys())})"
+        mux = f", mux={self.mux_id}/{self.mux_sample}" if self.mux_id is not None else ""
+        return f"Sample({self.id}, tags={list(self.tags.keys())}{mux})"
     
     def __repr__(self) -> str:
         return self.__str__()
@@ -905,6 +1042,14 @@ class Experiments:
         
         # Make a copy to avoid modifying the original
         df = df.copy()
+
+        # Optional multiplexing columns: add as empty if absent (older data_mappers)
+        for col in MUX_COLUMNS:
+            if col not in df.columns:
+                df[col] = np.nan
+            else:
+                # Treat empty strings as missing
+                df[col] = df[col].map(_na_to_none)
         
         # Convert categorical columns
         cat_cols = ['exp', 'counts_dir', 'samp-id', 'tag', 'mod', 'gex_tag', 'use_bcs', 'metrics_dir']
@@ -973,6 +1118,45 @@ class Experiments:
                 f"Invalid use_bcs values: {invalid_use_bcs}. "
                 f"Must be 'union', 'intersection', or a tag name from: {all_tags}"
             )
+
+        # 7. Validate multiplexing columns
+        half_set = df['mux_id'].isna() != df['mux_sample'].isna()
+        if half_set.any():
+            raise ValueError(
+                f"Row(s) {df[half_set].index.tolist()}: 'mux_id' and 'mux_sample' must be set together."
+            )
+        mux_rows = df[df['mux_id'].notna()]
+        if len(mux_rows) > 0:
+            # One mux_id / mux_sample per (exp, samp-id)
+            for (exp, sample), group in mux_rows.groupby(['exp', 'samp-id'], observed=True):
+                for col in MUX_COLUMNS:
+                    vals = group[col].unique()
+                    if len(vals) > 1:
+                        raise ValueError(
+                            f"Multiple '{col}' values for ({exp}, {sample}): {vals.tolist()}. "
+                            "Expected one per sample."
+                        )
+            # A mux_id may not also be the samp-id of a sample that lives in a *different* run
+            # (otherwise cr/<mux_id>/ would have to hold two different outdirs).
+            for exp, group in mux_rows.groupby('exp', observed=True):
+                exp_df = df[df['exp'] == exp]
+                for mux_id in group['mux_id'].astype(str).unique():
+                    same_name = exp_df[exp_df['samp-id'].astype(str) == mux_id]
+                    other_run = same_name[same_name['mux_id'].astype(str) != mux_id]
+                    if len(other_run) > 0:
+                        raise ValueError(
+                            f"{exp}: 'mux_id' {mux_id!r} is also the 'samp-id' of a sample that is not "
+                            f"part of that pooled run. The pooled run's sample token must be distinct."
+                        )
+            # Within a pooled run, each per_sample_outs entry belongs to exactly one sample
+            for (exp, mux_id, tag), group in mux_rows.groupby(['exp', 'mux_id', 'tag'], observed=True):
+                mapping = group.drop_duplicates(['samp-id', 'mux_sample'])[['samp-id', 'mux_sample']]
+                dup = mapping[mapping['mux_sample'].duplicated(keep=False)]
+                if len(dup) > 0:
+                    raise ValueError(
+                        f"({exp}, {mux_id}, {tag}): 'mux_sample' value(s) "
+                        f"{sorted(dup['mux_sample'].unique().tolist())} are assigned to more than one samp-id."
+                    )
         
         return df
     
@@ -1106,6 +1290,12 @@ def make_mudata(experiments: Experiments,
     All loading parameters (which counts_dir to use, how to consolidate
     barcodes, etc.) are read from the data_mapper DataFrame that was used
     to create the Experiments object.
+
+    Multiplexed samples (several real samples pooled into one GEM well, e.g.
+    Flex v2 probe barcoding; see the ``mux_id``/``mux_sample`` data_mapper
+    columns) are loaded from the pooled run's raw matrix, which is read once
+    per experiment and sliced by each sample's own per_sample_outs barcodes.
+    Each real sample becomes its own batch, exactly like a non-multiplexed one.
     
     Parameters
     ----------
@@ -1144,6 +1334,30 @@ def make_mudata(experiments: Experiments,
         """Print message if verbosity >= level."""
         if verbosity >= level:
             print(msg)
+
+    # Multiplexed samples share one pooled raw matrix; cache it (per experiment) so it is
+    # read once rather than once per sample. Non-multiplexed matrices are never cached.
+    h5_cache: Dict[Tuple[Path, bool], sc.AnnData] = {}
+
+    def _load_raw(tag: Tag, label: str) -> sc.AnnData:
+        tag_use_mtx = bool(tag.use_mtx) and tag.counts_dir in MTX_COUNTS_DIRS
+        h5_path = tag.get_raw_h5_path()  # Uses tag.counts_dir by default
+        if h5_path is None:
+            raise FileNotFoundError(f"No H5 file found for {label}")
+        key = (h5_path, tag_use_mtx)
+        if key in h5_cache:
+            _vprint(f"    Reusing pooled H5 from {tag.name} ({tag.counts_dir}): {h5_path.name}", level=2)
+            return h5_cache[key], h5_path
+        _vprint(f"    Loading H5 from {tag.name} ({tag.counts_dir}): {h5_path.name}", level=2)
+        with QuietScanpyLoad(0):  # Always quiet scanpy
+            if tag_use_mtx:
+                adata = sc.read_10x_mtx(h5_path.with_suffix(''), gex_only=False)
+            else:
+                adata = sc.read_10x_h5(h5_path, gex_only=False)
+            adata.var_names_make_unique()
+        if tag.mux_id is not None:
+            h5_cache[key] = adata
+        return adata, h5_path
     
     mdatas = []
     all_metrics = []
@@ -1158,9 +1372,13 @@ def make_mudata(experiments: Experiments,
     
     for exp_idx, exp in enumerate(experiments):
         _vprint(f"Processing {exp.name} ({exp_idx + 1}/{n_exps})", level=1)
+        h5_cache.clear()
         
         for sample_id, sample in exp.samples.items():
-            _vprint(f"  Sample {sample_id}", level=1)
+            if sample.multiplexed:
+                _vprint(f"  Sample {sample_id} (pooled run {sample.mux_id}, per_sample_outs {sample.mux_sample})", level=1)
+            else:
+                _vprint(f"  Sample {sample_id}", level=1)
             
             # Get barcodes using the use_bcs specified in data_mapper
             bcs = sample.get_bcs(use=sample.tags[list(sample.tags.keys())[0]].use_bcs or 'union')
@@ -1181,22 +1399,7 @@ def make_mudata(experiments: Experiments,
             
             # Load the GEX tag's H5 once - it contains both GEX and the tag's modality data
             # counts_dir is determined by data_mapper (stored in tag.counts_dir)
-            use_mtx = gex_tag_obj.use_mtx and gex_tag_obj.counts_dir in MTX_COUNTS_DIRS
-            
-            with QuietScanpyLoad(0):  # Always quiet scanpy
-                h5_path = gex_tag_obj.get_raw_h5_path()  # Uses tag.counts_dir by default
-                if h5_path is None:
-                    raise FileNotFoundError(f"No H5 file found for {exp.name}/{sample_id}/{gex_tag_name}")
-                
-                _vprint(f"    Loading H5 from {gex_tag_name} ({gex_tag_obj.counts_dir}): {h5_path.name}", level=2)
-                
-                if use_mtx:
-                    mtx_path = h5_path.with_suffix('')
-                    gex_adata = sc.read_10x_mtx(mtx_path, gex_only=False)
-                else:
-                    gex_adata = sc.read_10x_h5(h5_path, gex_only=False)
-                
-                gex_adata.var_names_make_unique()
+            gex_adata, h5_path = _load_raw(gex_tag_obj, f"{exp.name}/{sample_id}/{gex_tag_name}")
             
             # If loading from CellBender, extract CB-specific metadata (cell_probability, etc.)
             cb_metadata = None
@@ -1266,23 +1469,11 @@ def make_mudata(experiments: Experiments,
                     continue
                 
                 # counts_dir is determined by data_mapper (stored in tag.counts_dir)
-                tag_use_mtx = tag.use_mtx and tag.counts_dir in MTX_COUNTS_DIRS
-                
-                with QuietScanpyLoad(0):  # Always quiet scanpy
-                    h5_path = tag.get_raw_h5_path()  # Uses tag.counts_dir by default
-                    if h5_path is None:
-                        warnings.warn(f"No H5 file found for {exp.name}/{sample_id}/{tag_name}, skipping")
-                        continue
-                    
-                    _vprint(f"    Loading H5 from {tag_name} ({tag.counts_dir}): {h5_path.name}", level=2)
-                    
-                    if tag_use_mtx:
-                        mtx_path = h5_path.with_suffix('')
-                        tag_adata = sc.read_10x_mtx(mtx_path, gex_only=False)
-                    else:
-                        tag_adata = sc.read_10x_h5(h5_path, gex_only=False)
-                    
-                    tag_adata.var_names_make_unique()
+                try:
+                    tag_adata, _ = _load_raw(tag, f"{exp.name}/{sample_id}/{tag_name}")
+                except FileNotFoundError:
+                    warnings.warn(f"No H5 file found for {exp.name}/{sample_id}/{tag_name}, skipping")
+                    continue
                 
                 # Filter variables based on criteria (extract only the tag's modality, not GEX)
                 lib_tag_dict = {mod: tag.filter_criteria}
@@ -1321,6 +1512,8 @@ def make_mudata(experiments: Experiments,
             
             mdatas.append(sample_mdata)
             batch_counter += 1
+
+        h5_cache.clear()
     
     # Concatenate all MuDatas
     if len(mdatas) == 1:
