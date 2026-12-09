@@ -155,6 +155,33 @@ def get_lerper(lims1: AxisLimits,
     return lerper
 
 
+def get_well_lims_and_lerper(chip) -> Tuple[Dict[str, Tuple[Number, Number]], Callable[[Point], Point]]:
+    """
+    Computes the plot limits in well units for a chip and a lerper that maps points
+    from the chip's metric coordinate system to well units.
+
+    Parameters
+    ----------
+    chip : Chip
+        The chip object (e.g., `mdata['xyz'].uns['survey'].chips[chipnum]`).
+
+    Returns
+    -------
+    lims : dict
+        Dictionary with keys 'x' and 'y' mapping to (min, max) limits in well units,
+        padded by half a well plus one wall width on each side.
+    lerper : Callable[[Point], Point]
+        A function that maps a point (x, y) from `chip.array.lims` (metric units)
+        into the well-unit coordinate system defined by `lims`.
+    """
+    xy = chip.array.wells[['x', 'y']]
+    wall_dist = (chip.array.w/chip.array.pitch)
+    half_well_dist = 0.5*(chip.array.s/chip.array.pitch)
+    lims = dict(zip(['x', 'y'], zip(xy.min() - half_well_dist - wall_dist, xy.max() + half_well_dist + wall_dist)))
+    lerper = get_lerper((chip.array.lims['x'], chip.array.lims['y']), (lims['x'], lims['y']))
+    return lims, lerper
+
+
 def arrplot(mdata: md.MuData,
             chipnum: int,
             color: Optional[str] = None,
@@ -426,11 +453,7 @@ def arrplot(mdata: md.MuData,
             """An identity function that returns the input unchanged."""
             return p
     elif units == 'w':
-        xy = chip.array.wells[['x', 'y']]
-        wall_dist = (chip.array.w/chip.array.pitch)
-        half_well_dist = 0.5*(chip.array.s/chip.array.pitch)
-        lims = dict(zip(['x', 'y'], zip(xy.min() - half_well_dist - wall_dist, xy.max() + half_well_dist + wall_dist)))
-        lerper = get_lerper((chip.array.lims['x'], chip.array.lims['y']), (lims['x'], lims['y']))
+        lims, lerper = get_well_lims_and_lerper(chip)
     else:
         raise ValueError("Invalid units. Only 'm' or 'w' is supported.")
 
@@ -1226,11 +1249,7 @@ def hoodmap(mdata: md.MuData,
                 """An identity function that returns the input unchanged."""
                 return p
         elif units == 'w':
-            xy = chip.array.wells[['x', 'y']]
-            wall_dist = (chip.array.w/chip.array.pitch)
-            half_well_dist = 0.5*(chip.array.s/chip.array.pitch)
-            lims = dict(zip(['x', 'y'], zip(xy.min() - half_well_dist - wall_dist, xy.max() + half_well_dist + wall_dist)))
-            lerper = get_lerper((chip.array.lims['x'], chip.array.lims['y']), (lims['x'], lims['y']))
+            lims, lerper = get_well_lims_and_lerper(chip)
         else:
             raise ValueError("Invalid units. Only 'm' or 'w' is supported.")
     else:
@@ -1238,10 +1257,7 @@ def hoodmap(mdata: md.MuData,
         if units != 'w':
             raise NotImplementedError("Only units='w' is currently supported in hoodmap() for pie/circle mode.")
         else:
-            xy = chip.array.wells[['x', 'y']]
-            wall_dist = (chip.array.w/chip.array.pitch)
-            half_well_dist = 0.5*(chip.array.s/chip.array.pitch)
-            lims = dict(zip(['x', 'y'], zip(xy.min() - half_well_dist - wall_dist, xy.max() + half_well_dist + wall_dist)))
+            lims, _ = get_well_lims_and_lerper(chip)
     
     # Get Axes object and set limits
     if ax is None:
@@ -3032,11 +3048,7 @@ def plot_niches(mdata, chipnum, niches, mod, subset=None,
             niches2wells = submdata['xyz'].obs[['id', transfer_col_name]].dropna().drop_duplicates().reset_index(drop=True)
             niches2wells = niches2wells.groupby(transfer_col_name, observed=True)['id'].apply(list).to_dict()
 
-        xy = chip.array.wells[['x', 'y']]
-        wall_dist = (chip.array.w/chip.array.pitch)
-        half_well_dist = 0.5*(chip.array.s/chip.array.pitch)
-        lims = dict(zip(['x', 'y'], zip(xy.min() - half_well_dist - wall_dist, xy.max() + half_well_dist + wall_dist)))
-        lerper = get_lerper((chip.array.lims['x'], chip.array.lims['y']), (lims['x'], lims['y']))
+        lims, lerper = get_well_lims_and_lerper(chip)
         
         niche_locs = {spniche: welldata.loc[niches2wells[spniche]][['arr-row', 'arr-col']].values for spniche in niches}
         outline_verts_lerped = [lerper(p) for p in outline_verts]
