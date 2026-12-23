@@ -2065,6 +2065,13 @@ class Survey:
             If True, allows overwriting of existing chip number information in
             the MuData object. Defaults to False.
 
+        Notes
+        -----
+        The MuData object may contain cells that were not profiled on a Survey
+        chip (i.e. their `meta_key` has no `chip_key_prop` metadata). Such cells
+        are kept in the MuData object with a missing `chip_key_prop` value and
+        are ignored by all per-chip processing steps.
+
         Attributes
         ----------
         mdata : md.MuData
@@ -2103,7 +2110,25 @@ class Survey:
         for mod in chipset.bctypes:
             # Adding props will check that metadata exists
             meta.add_prop_to_obs(mdata[mod], meta_key, chip_key_prop, overwrite=overwrite)
-            mdata[mod].obs[chip_key_prop] = mdata[mod].obs[chip_key_prop].astype(int)
+            # Cells whose `meta_key` has no chip metadata (e.g. samples not profiled on
+            # the Survey assay) come back as NaN. Keep them in the mdata but leave their
+            # chip number as a missing value so they are ignored by all per-chip
+            # `.isin([chip_num])` subsetting downstream.
+            chip_col = pd.to_numeric(mdata[mod].obs[chip_key_prop].astype(object))
+            no_chip = chip_col.isna()
+            if no_chip.all():
+                raise ValueError(
+                    f"No cells in mdata['{mod}'] have a '{chip_key_prop}' value. Please check that "
+                    f"mdata['{mod}'].uns['meta']['{meta_key}']['{chip_key_prop}'] is populated.")
+            if no_chip.any():
+                warnings.warn(
+                    f"{no_chip.sum()} of {no_chip.shape[0]} cells in mdata['{mod}'] have no "
+                    f"'{chip_key_prop}' (no chip metadata for their '{meta_key}'). These cells "
+                    "will be ignored during spatial calling.")
+                chip_col = chip_col.astype('Int64')
+            else:
+                chip_col = chip_col.astype(int)
+            mdata[mod].obs[chip_key_prop] = chip_col
             meta.convert_to_categorical(mdata[mod].obs, chip_key_prop, verbose=False)
             
         # spmods = get_spmods_dict(mdata, chipset=chipset, chip_key_prop=chip_key_prop)

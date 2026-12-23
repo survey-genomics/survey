@@ -152,6 +152,17 @@ def get_chipset_params(meta_rxn: pd.DataFrame) -> Tuple[Dict, pd.DataFrame]:
     if not isinstance(meta_rxn, pd.DataFrame):
         raise TypeError("meta_rxn must be a pandas DataFrame")
 
+    if 'chip-num' not in meta_rxn.columns:
+        raise KeyError("Meta DataFrame must contain the 'chip-num' column.")
+
+    # Reactions without a chip (e.g. samples not profiled on the Survey assay) carry
+    # no chip information and are excluded from the ChipSet parameters.
+    no_chip = meta_rxn['chip-num'].isna()
+    if no_chip.any():
+        print(f"Ignoring {no_chip.sum()} reaction(s) in meta_rxn without a 'chip-num': "
+              f"{meta_rxn.index[no_chip].tolist()}")
+        meta_rxn = meta_rxn.loc[~no_chip]
+
     array_params = get_array_params(meta_rxn)
     chip_meta = get_chip_meta(meta_rxn)
 
